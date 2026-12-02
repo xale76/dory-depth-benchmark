@@ -1,0 +1,76 @@
+--- a/src/models/dory.cpp
++++ b/src/models/dory.cpp
+@@ -1,6 +1,12 @@
+ #include "models.h"
+ 
+ #include <stdexcept>
++
++static thread_local bool dory_trace_readouts = false;
++
++void dory_trace_enable_readouts(bool enabled) {
++    dory_trace_readouts = enabled;
++}
+ 
+ void llama_model_dory::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_INPUT_LAYER_COUNT, n_input);
+@@ -132,7 +138,7 @@
+     const auto norm = [&](ggml_tensor * x) { return build_gdn_l2_norm(ctx0, x, 1e-6f); };
+     const auto f32 = [&](ggml_tensor * x) { return x->type == GGML_TYPE_F32 ? x : ggml_cast(ctx0, x, GGML_TYPE_F32); };
+ 
+-    for (int il = 0; il < n_layer; ++il) {
++    const auto build_layer = [&](int il) {
+         const int p = model.physical[il];
+         const auto & l = model.layers[il];
+         const auto & s = model.scale[il];
+@@ -179,14 +185,49 @@
+             cur = norm(cur);
+         }
+         cb(cur, "l_out", il);
++    };
++    const auto build_logits = [&](ggml_tensor * hidden) {
++        return ggml_mul(ctx0, build_lora_mm(model.output, hidden),
++                        ggml_scale(ctx0, f32(model.logit_scale), 1.0f / model.init_std));
++    };
++    if (dory_trace_readouts && (n_tokens != 1 || model.recurrent_kv_cache_mode != "last_loop")) {
++        throw std::runtime_error("Dory read-outs require batch 1 and last_loop KV");
++    }
++
++    std::vector<ggml_tensor *> probes;
++    for (int il = 0; il < recurrent_end; ++il) {
++        build_layer(il);
++        const int completed = il + 1 - model.n_input;
++        if (dory_trace_readouts && completed > 0 && il + 1 < recurrent_end &&
++                completed % model.n_recurrent == 0) {
++            probes.push_back(cur);
++        }
++    }
++    auto * final_state = cur;
++    if (!probes.empty()) {
++        ggml_build_forward_expand(gf, final_state);
++    }
++    // Each branch reads the original prefix. Only the current token's Output KV
++    // is overwritten, and the canonical branch runs last to commit its own KV.
++    for (size_t i = 0; i < probes.size(); ++i) {
++        cur = probes[i];
++        for (int il = recurrent_end; il < n_layer; ++il) {
++            build_layer(il);
++        }
++        auto * greedy = ggml_argmax(ctx0, build_logits(cur));
++        cb(greedy, "dory_trace_greedy", int(i + 1));
++        ggml_build_forward_expand(gf, greedy);
++    }
++    cur = final_state;
++    for (int il = recurrent_end; il < n_layer; ++il) {
++        build_layer(il);
+     }
+     if (out_ids) {
+         cur = ggml_get_rows(ctx0, cur, out_ids);
+     }
+     res->t_embd = cur;
+     cb(cur, "result_norm", -1);
+-    cur = build_lora_mm(model.output, cur);
+-    cur = ggml_mul(ctx0, cur, ggml_scale(ctx0, f32(model.logit_scale), 1.0f / model.init_std));
++    cur = build_logits(cur);
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+     ggml_build_forward_expand(gf, cur);
